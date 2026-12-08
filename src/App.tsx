@@ -680,6 +680,8 @@ function App() {
     forceCloseConfirmOpen,
     setForceCloseConfirmOpen,
     isForceClosingCodex: isKillingCodex,
+    closeError,
+    setCloseError,
     closeCodexProcesses,
   } = useForceCloseCodexProcesses({
     processCount: processInfo?.count ?? 0,
@@ -810,6 +812,7 @@ function App() {
     const accountId = pendingSwitchAccountId;
     const shouldReopen = desktopReopen.available && desktopReopen.reopen;
     let preparedRecoveryCount = 0;
+    let closeBlocked = false;
     let reopened = false;
     setIsCompletingForceClose(true);
     try {
@@ -828,6 +831,7 @@ function App() {
       }
       const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
       if (!result?.processInfo?.can_switch) {
+        closeBlocked = true;
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
         }
@@ -879,9 +883,13 @@ function App() {
         await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
       }
       console.error("Failed to switch account after closing Codex:", err);
-      showWarmupToast(`Switch failed after closing Codex: ${formatWarmupError(err)}`, true);
+      closeBlocked = true;
+      setCloseError(formatWarmupError(err));
     } finally {
-      setPendingSwitchAccountId(null);
+      if (!closeBlocked) {
+        setPendingSwitchAccountId(null);
+        setForceCloseConfirmOpen(false);
+      }
       setSwitchingId(null);
       setIsCompletingForceClose(false);
       forceCloseInFlightRef.current = false;
@@ -2193,6 +2201,14 @@ function App() {
                   </>
                 )}
               </div>
+              {isTauriRuntime() && /Linux/i.test(navigator.userAgent) && !codexClose.forceClose && (
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  Verified Konsole tabs receive Ctrl+D so Codex can print its resume command.
+                </p>
+              )}
+              {closeError && (
+                <p role="alert" className="whitespace-pre-line text-sm text-red-600 dark:text-red-300">{closeError}</p>
+              )}
               {pendingSwitchAccount && (
                 <p className="text-sm text-gray-600 dark:text-gray-300">
                   After closing Codex, Codex Switcher will switch to{" "}
@@ -2275,7 +2291,7 @@ function App() {
               >
                 {isForceClosingCodex
                   ? (codexClose.forceClose ? "Force closing..." : "Closing...")
-                  : closeConfirmLabel}
+                  : closeError ? (pendingSwitchAccount ? "Retry switch" : "Retry close") : closeConfirmLabel}
               </button>
             </div>
           </div>

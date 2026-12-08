@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import type { CodexProcessInfo } from "../types";
-import { invokeBackend } from "../lib/platform";
+import { invokeBackend, isTauriRuntime } from "../lib/platform";
 
 interface KillCodexProcessesResult {
   targeted_count: number;
@@ -23,22 +23,28 @@ export function useForceCloseCodexProcesses({
   formatError,
 }: UseForceCloseCodexProcessesOptions) {
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const setForceCloseConfirmOpen = useCallback((open: boolean) => {
+    setCloseError(null);
+    setConfirmOpen(open);
+  }, []);
   const [isForceClosing, setIsForceClosing] = useState(false);
 
   const closeCodexProcesses = useCallback(async (reopenDesktop = false, forceClose = false) => {
     try {
       setIsForceClosing(true);
+      setCloseError(null);
 
       const result = await invokeBackend<KillCodexProcessesResult>(
         "kill_codex_processes",
-        { reopenDesktop, forceClose }
+        { reopenDesktop, forceClose, disconnectCli: isTauriRuntime() }
       );
       const latestProcessInfo = await checkProcesses();
       const remainingCount = latestProcessInfo?.count ?? processCount;
       const closedCount = Math.max(0, processCount - remainingCount);
 
       if (!latestProcessInfo) {
-        showToast("Could not verify that Codex closed. Account switching and reopening were skipped.", true);
+        setCloseError("Could not verify that Codex closed. Please retry.");
       } else if (result.targeted_count === 0) {
         showToast("No running Codex processes found.");
       } else if (remainingCount === 0) {
@@ -61,20 +67,24 @@ export function useForceCloseCodexProcesses({
         );
       }
 
+      if (latestProcessInfo && !latestProcessInfo.can_switch) {
+        setCloseError(`${remainingCount} Codex session(s) are still open. Close them and retry.`);
+      }
       return { processInfo: latestProcessInfo, reopenToken: result.reopen_token ?? null };
     } catch (err) {
       console.error("Failed to close Codex processes:", err);
-      showToast(`Close failed: ${formatError(err)}`, true);
+      setCloseError(formatError(err));
       return null;
     } finally {
-      setConfirmOpen(false);
       setIsForceClosing(false);
     }
   }, [checkProcesses, formatError, processCount, showToast]);
 
   return {
     forceCloseConfirmOpen: confirmOpen,
-    setForceCloseConfirmOpen: setConfirmOpen,
+    setForceCloseConfirmOpen,
+    closeError,
+    setCloseError,
     isForceClosingCodex: isForceClosing,
     closeCodexProcesses,
   };

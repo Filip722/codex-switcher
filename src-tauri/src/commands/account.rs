@@ -203,13 +203,10 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
 
     // The CLI daemon keeps the account it loaded at start. Stop it before
     // auth.json changes; the next CLI session starts a new daemon.
-    let daemon_stop = tokio::task::spawn_blocking(stop_cli_daemon_if_running).await;
-    if let Err(err) = daemon_stop
-        .map_err(anyhow::Error::from)
-        .and_then(|stopped| stopped)
-    {
-        println!("[Account] Failed to stop the Codex CLI daemon: {err:#}");
-    }
+    stop_cli_daemon_if_running().await.map_err(|error| {
+        format!("Could not stop the Codex CLI daemon. Finish any background turns and retry. {error:#}")
+    })?;
+    let live_auth = read_current_auth().map_err(|error| error.to_string())?;
 
     // ChatGPT rotates single-use refresh tokens. Preserve the latest token
     // before replacing auth.json, otherwise switching back restores a stale one.

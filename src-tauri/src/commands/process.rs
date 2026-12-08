@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 mod desktop_reopen;
 pub use desktop_reopen::*;
 
+#[cfg(target_os = "linux")]
+#[path = "konsole_close.rs"]
+mod konsole_close;
+
 use super::cli_daemon::is_cli_daemon_running;
 
 #[cfg(any(windows, test))]
@@ -114,11 +118,13 @@ pub(crate) fn is_codex_running_switch_block(error: &str) -> bool {
 pub async fn kill_codex_processes(
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
+    disconnect_cli: Option<bool>,
 ) -> Result<KillCodexProcessesResult, String> {
     tokio::task::spawn_blocking(move || {
         close_codex_processes_blocking(
             reopen_desktop.unwrap_or(false),
             force_close.unwrap_or(false),
+            disconnect_cli.unwrap_or(false),
         )
     })
     .await
@@ -128,8 +134,43 @@ pub async fn kill_codex_processes(
 fn close_codex_processes_blocking(
     reopen_desktop: bool,
     force_close: bool,
+    disconnect_cli: bool,
 ) -> Result<KillCodexProcessesResult, String> {
     let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = disconnect_cli;
+    #[cfg(target_os = "linux")]
+    if disconnect_cli && !force_close {
+        let mut sent = Vec::new();
+        let mut blocked = Vec::new();
+        for &pid in &pids {
+            match konsole_close::disconnect(pid) {
+                Ok(()) => sent.push(pid),
+                Err(error) if process_exists(pid) => blocked.push((pid, error)),
+                Err(_) => {}
+            }
+        }
+        wait_for_processes_to_exit(&sent, Duration::from_secs(8));
+        let errors = blocked
+            .into_iter()
+            .filter(|(pid, _)| process_exists(*pid))
+            .map(|(_, error)| error)
+            .chain(sent.into_iter().filter(|&pid| process_exists(pid)).map(konsole_close::still_open))
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Err(format!(
+                "Exit these sessions with Ctrl+D or /exit, then choose Retry switch.\n{}",
+                errors.join("\n")
+            ));
+        }
+        return Ok(KillCodexProcessesResult {
+            targeted_count: pids.len(),
+            killed_pids: pids,
+            failed_pids: Vec::new(),
+            reopen_token: None,
+        });
+    }
+
     // Capture exact desktop identities before termination. Detection failure must
     // never prevent the existing close-only flow.
     let desktops = if reopen_desktop || (cfg!(target_os = "macos") && !force_close) {
@@ -406,7 +447,7 @@ fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn current_unix_uid() -> Option<u32> {
     Command::new("id")
         .arg("-u")
@@ -465,81 +506,86 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
 
         // Include TTY so we can distinguish interactive CLI sessions from
         // background helper processes such as lingering app-server instances.
-        let output = Command::new("ps")
-            .args(["-axo", "pid=,tty=,command="])
-            .output();
+        let mut ps = Command::new("ps");
+        #[cfg(target_os = "linux")]
+        {
+            let uid = current_unix_uid().ok_or_else(|| anyhow::anyhow!("Could not identify the current Unix user"))?;
+            ps.args(["-ww", "-u", &uid.to_string(), "-o", "pid=,tty=,command="]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        ps.args(["-axo", "pid=,tty=,command="]);
+        let output = ps.output()?;
+        anyhow::ensure!(output.status.success(), "Could not list Codex processes");
 
-        if let Ok(output) = output {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
 
-                let mut parts = line.split_whitespace();
-                let Some(pid_str) = parts.next() else {
-                    continue;
-                };
-                let Some(tty) = parts.next() else {
-                    continue;
-                };
-                let command = parts.collect::<Vec<_>>().join(" ");
-                if command.is_empty() {
-                    continue;
-                }
+            let mut parts = line.split_whitespace();
+            let Some(pid_str) = parts.next() else {
+                continue;
+            };
+            let Some(tty) = parts.next() else {
+                continue;
+            };
+            let command = parts.collect::<Vec<_>>().join(" ");
+            if command.is_empty() {
+                continue;
+            }
 
-                let Ok(pid) = pid_str.parse::<u32>() else {
-                    continue;
-                };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
 
-                let lowercase_command = command.to_ascii_lowercase();
-                let is_switcher = lowercase_command.contains("codex-switcher");
+            let lowercase_command = command.to_ascii_lowercase();
+            let is_switcher = lowercase_command.contains("codex-switcher");
 
-                if is_switcher {
-                    continue;
-                }
+            if is_switcher {
+                continue;
+            }
 
-                // macOS app bundle paths can contain spaces (`Codex Helper.app`), so
-                // splitting on whitespace can turn helper processes into false
-                // positives for the main `Codex` app. Detect by full command shape
-                // instead of relying on the first token.
-                let first_token = command.split_whitespace().next().unwrap_or("");
-                let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
-                let process_name = process_names.get(&pid).map(String::as_str);
-                #[cfg(target_os = "macos")]
-                let bundle_identifier = read_macos_app_bundle_identifier(&command, process_name);
-                #[cfg(not(target_os = "macos"))]
-                let bundle_identifier: Option<String> = None;
-                let is_codex_desktop = is_macos_codex_desktop_process(
-                    &command,
-                    process_name,
-                    bundle_identifier.as_deref(),
-                );
+            // macOS app bundle paths can contain spaces (`Codex Helper.app`), so
+            // splitting on whitespace can turn helper processes into false
+            // positives for the main `Codex` app. Detect by full command shape
+            // instead of relying on the first token.
+            let first_token = command.split_whitespace().next().unwrap_or("");
+            let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
+            let process_name = process_names.get(&pid).map(String::as_str);
+            #[cfg(target_os = "macos")]
+            let bundle_identifier = read_macos_app_bundle_identifier(&command, process_name);
+            #[cfg(not(target_os = "macos"))]
+            let bundle_identifier: Option<String> = None;
+            let is_codex_desktop = is_macos_codex_desktop_process(
+                &command,
+                process_name,
+                bundle_identifier.as_deref(),
+            );
 
-                if !is_codex_cli && !is_codex_desktop {
-                    continue;
-                }
+            if !is_codex_cli && !is_codex_desktop {
+                continue;
+            }
 
-                if pid == std::process::id() || pids.contains(&pid) {
-                    continue;
-                }
+            if pid == std::process::id() || pids.contains(&pid) {
+                continue;
+            }
 
-                let is_ide_plugin = is_ide_plugin_process(&lowercase_command);
-                let is_app_server = lowercase_command.contains("codex app-server");
-                let has_tty = tty != "??" && tty != "?";
+            let is_ide_plugin = is_ide_plugin_process(&lowercase_command);
+            let is_app_server = lowercase_command.contains("codex app-server");
+            let has_tty = tty != "??" && tty != "?";
 
-                if is_ide_plugin || is_app_server {
-                    bg_count += 1;
-                    continue;
-                }
+            if is_ide_plugin || is_app_server {
+                bg_count += 1;
+                continue;
+            }
 
-                if is_codex_desktop || has_tty {
-                    pids.push(pid);
-                } else {
-                    // Headless or orphaned codex processes should not block switching.
-                    bg_count += 1;
-                }
+            if is_codex_desktop || has_tty {
+                pids.push(pid);
+            } else {
+                // Headless or orphaned codex processes should not block switching.
+                bg_count += 1;
             }
         }
 

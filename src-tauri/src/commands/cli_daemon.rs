@@ -24,26 +24,41 @@ pub(crate) fn is_cli_daemon_running() -> Option<bool> {
 
 /// Stop the managed CLI daemon so it cannot keep the previous account.
 /// The next CLI session starts a new daemon from its own environment.
-/// Returns false when no daemon is running.
-pub(crate) fn stop_cli_daemon_if_running() -> anyhow::Result<bool> {
+pub(crate) async fn stop_cli_daemon_if_running() -> anyhow::Result<()> {
     let codex_home = get_codex_home()?;
     if running_daemon_pid(&codex_home).is_none() {
-        return Ok(false);
+        return Ok(());
     }
 
-    let output = Command::new(managed_codex_path(&codex_home))
-        .args(["app-server", "daemon", "stop"])
-        .env("CODEX_HOME", &codex_home)
-        .output()
-        .context("Failed to run codex app-server daemon stop")?;
-    if !output.status.success() {
-        bail!(
-            "codex app-server daemon stop failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+    // Codex defaults to 60 seconds and supports up to 300 for graceful
+    // shutdown. Allow a short margin for the stop command to finish.
+    let grace_seconds = std::fs::read(codex_home.join("app-server-daemon/settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|settings| settings.get("shutdownGraceSeconds")?.as_u64())
+        .filter(|&seconds| seconds <= 300)
+        .unwrap_or(60);
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(grace_seconds + 10),
+        tokio::process::Command::new(managed_codex_path(&codex_home))
+            .args(["app-server", "daemon", "stop"])
+            .env("CODEX_HOME", &codex_home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .context("Timed out waiting for the Codex CLI daemon to stop")?
+    .context("Could not run codex app-server daemon stop")?;
+    if !status.success() {
+        bail!("Codex CLI daemon stop failed ({status})");
     }
-
-    Ok(true)
+    if running_daemon_pid(&codex_home).is_some() {
+        bail!("The Codex CLI daemon is still running");
+    }
+    Ok(())
 }
 
 fn running_daemon_pid(codex_home: &Path) -> Option<u32> {
