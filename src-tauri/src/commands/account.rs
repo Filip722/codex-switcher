@@ -238,17 +238,18 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
     // Update last_used_at
     touch_account(account_id).map_err(|e| e.to_string())?;
 
-    // Restart only positively identified IDE app-server helpers after switching.
-    // Never terminate an interactive Codex CLI process, on either platform.
+    // Credentials are committed. The Unix IDE refresh can finish independently.
     #[cfg(all(unix, not(test)))]
-    if let Ok(pids) = find_antigravity_processes() {
-        for pid in pids {
-            let _ = std::process::Command::new("kill")
-                .arg("-9")
-                .arg(pid.to_string())
-                .output();
+    tokio::spawn(async {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), restart_unix_ide_helpers())
+            .await
+            .is_err()
+        {
+            eprintln!("[Account] Timed out refreshing Codex IDE helpers");
         }
-    }
+    });
+
+    // Restart only positively identified IDE app-server helpers.
     #[cfg(all(windows, not(test)))]
     if let Ok(pids) = super::process::find_windows_ide_codex_helper_pids() {
         for pid in pids {
@@ -358,45 +359,44 @@ pub async fn import_accounts_full_encrypted_bytes(
     Ok(summary)
 }
 
-/// Find positively identified Antigravity codex assistant processes on Unix.
-#[cfg(unix)]
-fn find_antigravity_processes() -> anyhow::Result<Vec<u32>> {
-    let mut pids = Vec::new();
+/// Restart only the IDE's Codex app-server processes so they reload auth.json.
+#[cfg(all(unix, not(test)))]
+async fn restart_unix_ide_helpers() {
+    use std::process::Stdio;
+    use tokio::process::Command;
 
-    #[cfg(unix)]
-    {
-        // Use ps with custom format to get the pid and full command line
-        let output = std::process::Command::new("ps")
-            .args(["-eo", "pid,command"])
-            .output()?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines().skip(1) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            if let Some((pid_str, command)) = line.split_once(' ') {
-                let pid_str = pid_str.trim();
-                let command = command.trim();
-
-                // Antigravity processes have a specific path format
-                let is_antigravity = (command.contains(".antigravity/extensions/openai.chatgpt")
-                    || command.contains(".vscode/extensions/openai.chatgpt"))
-                    && (command.ends_with("codex app-server --analytics-default-enabled")
-                        || command.contains("/codex app-server"));
-
-                if is_antigravity {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        pids.push(pid);
-                    }
-                }
-            }
-        }
+    let output = Command::new("ps")
+        .args(["-eo", "pid,command"])
+        .kill_on_drop(true)
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return;
+    };
+    if !output.status.success() {
+        return;
     }
 
-    Ok(pids)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines().skip(1) {
+        let Some((pid, command)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let command = command.trim();
+        let is_ide_helper = (command.contains(".antigravity/extensions/openai.chatgpt")
+            || command.contains(".vscode/extensions/openai.chatgpt"))
+            && (command.ends_with("codex app-server --analytics-default-enabled")
+                || command.contains("/codex app-server"));
+        if is_ide_helper && pid.parse::<u32>().is_ok() {
+            let _ = Command::new("kill")
+                .args(["-9", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status()
+                .await;
+        }
+    }
 }
 
 fn encode_slim_payload_from_store(store: &AccountsStore) -> anyhow::Result<String> {

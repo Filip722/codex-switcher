@@ -2174,9 +2174,13 @@ function App() {
             </div>
             <div className="p-5 space-y-3 overflow-y-auto">
               <p className="text-sm text-gray-600 dark:text-gray-300">
-                This will {codexClose.forceClose ? "force close" : "gracefully close"} {processInfo?.count ?? 0} Codex process
-                {(processInfo?.count ?? 0) === 1 ? "" : "es"} that currently{" "}
-                {(processInfo?.count ?? 0) === 1 ? "blocks" : "block"} account switching.
+                {hasRunningProcesses ? (
+                  <>
+                    This will {codexClose.forceClose ? "force close" : "gracefully close"} {processInfo.count} Codex process
+                    {processInfo.count === 1 ? "" : "es"} that currently{" "}
+                    {processInfo.count === 1 ? "blocks" : "block"} account switching.
+                  </>
+                ) : "No running Codex sessions block account switching."}
               </p>
               <div className="space-y-2 rounded-lg border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-800">
                 {codexClose.preference !== "ask" ? (
@@ -2290,7 +2294,7 @@ function App() {
                 className={`px-4 py-2.5 text-sm font-medium rounded-lg text-white transition-colors disabled:opacity-50 ${codexClose.forceClose ? "bg-red-600 hover:bg-red-700" : "bg-orange-600 hover:bg-orange-700"}`}
               >
                 {isForceClosingCodex
-                  ? (codexClose.forceClose ? "Force closing..." : "Closing...")
+                  ? (switchingId !== null ? "Switching account..." : codexClose.forceClose ? "Force closing..." : "Closing...")
                   : closeError ? (pendingSwitchAccount ? "Retry switch" : "Retry close") : closeConfirmLabel}
               </button>
             </div>
