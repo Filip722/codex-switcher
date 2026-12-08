@@ -263,6 +263,8 @@ function App() {
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
   const [isNavMenuOpen, setIsNavMenuOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [resumeKonsoleSessions, setResumeKonsoleSessions] = useState(false);
+  const konsoleResumeRef = useRef({ tokens: [] as string[], skipped: 0 });
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
@@ -690,6 +692,14 @@ function App() {
     formatError: formatWarmupError,
   });
   const isForceClosingCodex = isKillingCodex || isCompletingForceClose;
+  const supportsKonsoleResume = isTauriRuntime() && /Linux/i.test(navigator.userAgent);
+  useEffect(() => {
+    if (!forceCloseConfirmOpen) {
+      setResumeKonsoleSessions(false);
+      konsoleResumeRef.current = { tokens: [], skipped: 0 };
+    }
+  }, [forceCloseConfirmOpen]);
+
   const desktopReopen = useDesktopReopen(forceCloseConfirmOpen);
   const codexClose = useCodexClosePreference(forceCloseConfirmOpen);
   const saveDesktopReopenPreference = (value: DesktopReopenPreference) => {
@@ -811,6 +821,8 @@ function App() {
     forceCloseInFlightRef.current = true;
     const accountId = pendingSwitchAccountId;
     const shouldReopen = desktopReopen.available && desktopReopen.reopen;
+    const captureCliResume = Boolean(accountId && supportsKonsoleResume && resumeKonsoleSessions && !codexClose.forceClose);
+    const cliResume = konsoleResumeRef.current;
     let preparedRecoveryCount = 0;
     let closeBlocked = false;
     let reopened = false;
@@ -829,7 +841,9 @@ function App() {
       } catch (err) {
         showWarmupToast(`Could not save close preference: ${formatWarmupError(err)}`, true);
       }
-      const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose);
+      const result = await closeCodexProcesses(shouldReopen, codexClose.forceClose, captureCliResume);
+      if (result?.cliResumeToken) cliResume.tokens.push(result.cliResumeToken);
+      cliResume.skipped += result?.cliResumeSkipped ?? 0;
       if (!result?.processInfo?.can_switch) {
         closeBlocked = true;
         if (preparedRecoveryCount > 0) {
@@ -855,6 +869,23 @@ function App() {
           }
         },
       );
+      if (captureCliResume && accountId) {
+        try {
+          if (cliResume.tokens.length === 0) {
+            showWarmupToast("Account switched. No CLI session could be identified. Resume from the original tabs.", true);
+          } else {
+            const [opened, failed] = await invokeBackend<[number, number]>("reopen_konsole_sessions", {
+              accountId,
+              tokens: cliResume.tokens,
+            });
+            const missed = failed + cliResume.skipped;
+            const message = `Account switched. Opened ${opened} CLI resume tab${opened === 1 ? "" : "s"}.`;
+            showWarmupToast(missed > 0 ? `${message} Resume ${missed} from the original tabs.` : message, missed > 0);
+          }
+        } catch (err) {
+          showWarmupToast(`Account switched, but CLI tabs could not reopen: ${formatWarmupError(err)}`, true);
+        }
+      }
       if (preparedRecoveryCount > 0 && reopened) {
         setRecoveryState({ status: "running", progress: { completed: 0, total: preparedRecoveryCount, current_session_id: null } });
         let acceptingProgress = true;
@@ -2205,10 +2236,22 @@ function App() {
                   </>
                 )}
               </div>
-              {isTauriRuntime() && /Linux/i.test(navigator.userAgent) && !codexClose.forceClose && (
+              {supportsKonsoleResume && !codexClose.forceClose && (
                 <p className="text-xs text-gray-500 dark:text-gray-400">
                   Verified Konsole tabs receive Ctrl+D so Codex can print its resume command.
                 </p>
+              )}
+              {supportsKonsoleResume && pendingSwitchAccount && !codexClose.forceClose && (
+                <label className="flex items-start gap-2 text-sm text-gray-700 dark:text-gray-200">
+                  <input
+                    type="checkbox"
+                    checked={resumeKonsoleSessions}
+                    onChange={(event) => setResumeKonsoleSessions(event.target.checked)}
+                    disabled={isForceClosingCodex}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600 disabled:opacity-50"
+                  />
+                  Resume these CLI sessions in new Konsole tabs
+                </label>
               )}
               {closeError && (
                 <p role="alert" className="whitespace-pre-line text-sm text-red-600 dark:text-red-300">{closeError}</p>
@@ -2245,7 +2288,7 @@ function App() {
                     <p className="text-xs text-gray-500 dark:text-gray-400">You can change this later in Settings. Terminal and IDE sessions will not reopen.</p>
                   </>
                 ) : (
-                  <p className="text-sm text-gray-500 dark:text-gray-400">No supported desktop app could be identified for reopening. Codex will only be closed.</p>
+                  <p className="text-sm text-gray-500 dark:text-gray-400">No supported Codex desktop app could be identified for reopening.</p>
                 )}
               </div>
               {pendingSwitchAccount && (
@@ -2258,7 +2301,7 @@ function App() {
                       disabled={isCompletingForceClose || desktopReopen.checking || !desktopReopen.available || !desktopReopen.reopen}
                       className="mt-0.5 h-4 w-4 shrink-0 accent-orange-600 disabled:opacity-50"
                     />
-                    Auto-resume interrupted conversations after switching
+                    Auto-resume interrupted desktop conversations after switching
                   </label>
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     {desktopReopen.checking

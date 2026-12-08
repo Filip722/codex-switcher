@@ -205,7 +205,7 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         "check_codex_processes" => to_json(check_codex_processes().await?),
         "kill_codex_processes" => {
             let args: CloseCodexArgs = parse_args(payload)?;
-            to_json(kill_codex_processes(args.reopen_desktop, args.force_close, None).await?)
+            to_json(kill_codex_processes(args.reopen_desktop, args.force_close, None, None).await?)
         }
         _ => Err(format!("Unsupported web command: {command}")),
     }

@@ -1,35 +1,121 @@
 //! Disconnect interactive Codex clients through their Konsole tabs.
 
-use std::{fs, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
-pub(super) fn disconnect(pid: u32) -> Result<(), String> {
-    send_ctrl_d(pid).map_err(|error| format!("{}: {error}", terminal_label(pid)))
+use uuid::Uuid;
+
+pub(super) struct Tab {
+    service: String,
+    path: String,
 }
 
-fn send_ctrl_d(pid: u32) -> Result<(), String> {
-    let environment = fs::read(format!("/proc/{pid}/environ"))
-        .map_err(|_| "Could not read the CLI's terminal address.")?;
-    let value = |key: &[u8]| {
-        environment
-            .split(|&byte| byte == 0)
-            .find_map(|entry| entry.strip_prefix(key))
-            .and_then(|value| std::str::from_utf8(value).ok())
-    };
-    let service = value(b"KONSOLE_DBUS_SERVICE=").filter(|value| address(value, ":1."));
-    let tab = value(b"KONSOLE_DBUS_SESSION=").filter(|value| address(value, "/Sessions/"));
-    let (Some(service), Some(tab)) = (service, tab) else {
-        return Err("No directly addressable Konsole tab.".into());
-    };
+pub(super) struct ResumeCapture {
+    cwd: PathBuf,
+    executable: PathBuf,
+    no_daemon: bool,
+    previous_ids: Vec<Uuid>,
+}
 
-    let call = |method: &str, arguments: &[&str]| {
-        let output = Command::new("/usr/bin/busctl")
+pub(super) struct ResumeTarget {
+    pub id: Uuid,
+    pub cwd: PathBuf,
+    pub executable: PathBuf,
+    pub no_daemon: bool,
+}
+
+impl Tab {
+    pub fn from_pid(pid: u32) -> Result<Self, String> {
+        let environment = fs::read(format!("/proc/{pid}/environ"))
+            .map_err(|_| "Could not read the CLI's terminal address.")?;
+        let service =
+            env_value(&environment, b"KONSOLE_DBUS_SERVICE=").filter(|value| address(value, ":1."));
+        let path = env_value(&environment, b"KONSOLE_DBUS_SESSION=")
+            .filter(|value| address(value, "/Sessions/"));
+        let (Some(service), Some(path)) = (service, path) else {
+            return Err("No directly addressable Konsole tab.".into());
+        };
+        Ok(Self {
+            service: service.to_owned(),
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn disconnect(&self, pid: u32) -> Result<(), String> {
+        if self.call("copyingSessions", &[], false)? != "ai 0" {
+            return Err("Konsole is broadcasting input.".into());
+        }
+        if self.call("foregroundProcessId", &[], false)? != format!("i {pid}") {
+            return Err("Codex is not in the foreground of its Konsole tab.".into());
+        }
+        self.call("sendText", &["s", "\u{4}"], false)?;
+        Ok(())
+    }
+
+    pub fn capture(&self, pid: u32) -> Option<ResumeCapture> {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let cwd = fs::read_link(proc.join("cwd")).ok()?;
+        let executable = fs::read_link(proc.join("exe")).ok()?;
+        if executable.file_name()? != "codex" || !executable.is_file() || !cwd.is_dir() {
+            return None;
+        }
+
+        let args = fs::read(proc.join("cmdline")).ok()?;
+        let args = args.split(|&byte| byte == 0).skip(1);
+        if args
+            .clone()
+            .any(|arg| arg == b"--remote" || arg.starts_with(b"--remote="))
+        {
+            return None;
+        }
+        let no_daemon = args.clone().any(|arg| arg == b"--no-daemon");
+        let env = fs::read(proc.join("environ")).ok()?;
+        let original_home = env_value(&env, b"CODEX_HOME=")
+            .map(PathBuf::from)
+            .or_else(|| env_value(&env, b"HOME=").map(|home| PathBuf::from(home).join(".codex")))?;
+        let switcher_home = crate::auth::get_codex_home().ok()?;
+        if cwd.join(original_home).canonicalize().ok()? != switcher_home.canonicalize().ok()? {
+            return None;
+        }
+
+        Some(ResumeCapture {
+            cwd: codex_working_directory(cwd, args)?,
+            executable,
+            no_daemon,
+            previous_ids: resume_ids(&self.displayed_text()?),
+        })
+    }
+
+    pub fn capture_after_close(&self, capture: ResumeCapture) -> Option<ResumeTarget> {
+        let id = fresh_resume_id(&capture.previous_ids, &self.displayed_text()?)?;
+        Some(ResumeTarget {
+            id,
+            cwd: capture.cwd,
+            executable: capture.executable,
+            no_daemon: capture.no_daemon,
+        })
+    }
+
+    fn displayed_text(&self) -> Option<String> {
+        let output = self
+            .call("getAllDisplayedText", &["b", "true"], true)
+            .ok()?;
+        let payload = serde_json::from_str::<serde_json::Value>(&output).ok()?;
+        Some(payload.get("data")?.get(0)?.as_str()?.to_owned())
+    }
+
+    fn call(&self, method: &str, arguments: &[&str], json: bool) -> Result<String, String> {
+        let mut busctl = Command::new("/usr/bin/busctl");
+        busctl
             .env_remove("LD_LIBRARY_PATH")
+            .args(["--user", "--timeout=2s"]);
+        if json {
+            busctl.arg("--json=short");
+        }
+        let output = busctl
             .args([
-                "--user",
-                "--timeout=2s",
                 "call",
-                service,
-                tab,
+                &self.service,
+                &self.path,
                 "org.kde.konsole.Session",
                 method,
             ])
@@ -43,23 +129,73 @@ fn send_ctrl_d(pid: u32) -> Result<(), String> {
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-
-    if call("copyingSessions", &[])? != "ai 0" {
-        return Err("Konsole is broadcasting input.".into());
     }
-    if call("foregroundProcessId", &[])? != format!("i {pid}") {
-        return Err("Codex is not in the foreground of its Konsole tab.".into());
-    }
-    call("sendText", &["s", "\u{4}"])?;
-    Ok(())
 }
 
-pub(super) fn still_open(pid: u32) -> String {
-    format!("{}: Codex stayed open after Ctrl+D.", terminal_label(pid))
+fn codex_working_directory<'a>(
+    cwd: PathBuf,
+    mut args: impl Iterator<Item = &'a [u8]>,
+) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut directory = None;
+    while let Some(arg) = args.next() {
+        let value = match arg {
+            b"--" => break,
+            b"--cd" | b"-C" => Some(args.next()?),
+            _ => arg
+                .strip_prefix(b"--cd=")
+                .or_else(|| arg.strip_prefix(b"-C=")),
+        };
+        if let Some(value) = value {
+            directory = Some(cwd.join(std::ffi::OsStr::from_bytes(value)));
+        }
+    }
+    directory.unwrap_or(cwd).canonicalize().ok()
 }
 
-fn terminal_label(pid: u32) -> String {
+fn env_value<'a>(environment: &'a [u8], key: &[u8]) -> Option<&'a str> {
+    environment
+        .split(|&byte| byte == 0)
+        .find_map(|entry| entry.strip_prefix(key))
+        .and_then(|value| std::str::from_utf8(value).ok())
+}
+
+fn resume_ids(text: &str) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    let mut reconnect = false;
+    for line in text.lines().map(str::trim) {
+        let candidate = if reconnect {
+            line.strip_prefix("codex resume ")
+        } else {
+            line.strip_prefix("To continue this session, run codex resume ")
+                .or_else(|| line.strip_prefix("Session ID: "))
+        };
+        reconnect = matches!(
+            line,
+            "To reconnect, run:" | "To continue this session, run:"
+        );
+        if let Some(id) = candidate
+            .filter(|id| id.len() == 36)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn fresh_resume_id(previous_ids: &[Uuid], text: &str) -> Option<Uuid> {
+    let mut fresh = resume_ids(text)
+        .into_iter()
+        .filter(|id| !previous_ids.contains(id));
+    let id = fresh.next()?;
+    fresh.next().is_none().then_some(id)
+}
+
+pub(super) fn terminal_label(pid: u32) -> String {
     fs::read_link(format!("/proc/{pid}/fd/0"))
         .ok()
         .filter(|path| path.starts_with("/dev/pts/"))
@@ -87,17 +223,31 @@ mod tests {
             .env_remove("KONSOLE_DBUS_SESSION")
             .spawn()
             .expect("start an isolated process");
-        let pid = process.id();
-        let result = disconnect(pid);
+        let result = Tab::from_pid(process.id());
         let still_running = process.try_wait().expect("check process status").is_none();
         if still_running {
             process.kill().expect("stop test process");
             process.wait().expect("reap test process");
         }
-
-        let error = result.expect_err("an unaddressable process needs a manual close");
-        assert!(error.contains(&format!("PID {pid}")));
-        assert!(error.contains("No directly addressable Konsole tab."));
+        assert!(matches!(result, Err(error) if error == "No directly addressable Konsole tab."));
         assert!(still_running);
+    }
+
+    #[test]
+    fn resumes_only_one_fresh_id_from_the_closed_tab() {
+        let old = Uuid::from_u128(1);
+        let fresh = Uuid::from_u128(2);
+        let stale_output = format!("To reconnect, run:\n  codex resume {old}");
+        let after = format!("{stale_output}\nTo reconnect, run:\n  codex resume {fresh}\n");
+        assert_eq!(fresh_resume_id(&[old], &after), Some(fresh));
+        let standalone = format!("To continue this session, run:\n  codex resume {fresh}\nOr run codex resume and select an existing session.");
+        assert_eq!(fresh_resume_id(&[old], &standalone), Some(fresh));
+        assert_eq!(fresh_resume_id(&[old], &stale_output), None);
+        assert_eq!(fresh_resume_id(&[], &after), None);
+        assert_eq!(fresh_resume_id(&[], &format!("codex resume {fresh}")), None);
+        assert_eq!(
+            fresh_resume_id(&[], &format!("Session ID: {fresh}")),
+            Some(fresh)
+        );
     }
 }

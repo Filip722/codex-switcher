@@ -7,6 +7,9 @@ interface KillCodexProcessesResult {
   killed_pids: number[];
   failed_pids: number[];
   reopen_token?: string | null;
+  cli_resume_token?: string | null;
+  cli_resume_skipped?: number;
+  close_error?: string | null;
 }
 
 interface UseForceCloseCodexProcessesOptions {
@@ -30,20 +33,26 @@ export function useForceCloseCodexProcesses({
   }, []);
   const [isForceClosing, setIsForceClosing] = useState(false);
 
-  const closeCodexProcesses = useCallback(async (reopenDesktop = false, forceClose = false) => {
+  const closeCodexProcesses = useCallback(async (
+    reopenDesktop = false,
+    forceClose = false,
+    captureCliResume = false,
+  ) => {
     try {
       setIsForceClosing(true);
       setCloseError(null);
 
       const result = await invokeBackend<KillCodexProcessesResult>(
         "kill_codex_processes",
-        { reopenDesktop, forceClose, disconnectCli: isTauriRuntime() }
+        { reopenDesktop, forceClose, disconnectCli: isTauriRuntime(), captureCliResume }
       );
       const latestProcessInfo = await checkProcesses();
       const remainingCount = latestProcessInfo?.count ?? processCount;
       const closedCount = Math.max(0, processCount - remainingCount);
 
-      if (!latestProcessInfo) {
+      if (result.close_error && !latestProcessInfo?.can_switch) {
+        setCloseError(result.close_error);
+      } else if (!latestProcessInfo) {
         setCloseError("Could not verify that Codex closed. Please retry.");
       } else if (result.targeted_count === 0) {
         showToast("No running Codex processes found.");
@@ -67,10 +76,15 @@ export function useForceCloseCodexProcesses({
         );
       }
 
-      if (latestProcessInfo && !latestProcessInfo.can_switch) {
+      if (!result.close_error && latestProcessInfo && !latestProcessInfo.can_switch) {
         setCloseError(`${remainingCount} Codex session(s) are still open. Close them and retry.`);
       }
-      return { processInfo: latestProcessInfo, reopenToken: result.reopen_token ?? null };
+      return {
+        processInfo: latestProcessInfo,
+        reopenToken: result.reopen_token ?? null,
+        cliResumeToken: result.cli_resume_token ?? null,
+        cliResumeSkipped: result.cli_resume_skipped ?? 0,
+      };
     } catch (err) {
       console.error("Failed to close Codex processes:", err);
       setCloseError(formatError(err));

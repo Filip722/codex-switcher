@@ -11,6 +11,10 @@ pub use desktop_reopen::*;
 #[path = "konsole_close.rs"]
 mod konsole_close;
 
+#[cfg(target_os = "linux")]
+#[path = "konsole_resume.rs"]
+mod konsole_resume;
+
 use super::cli_daemon::is_cli_daemon_running;
 
 #[cfg(any(windows, test))]
@@ -69,6 +73,9 @@ pub struct KillCodexProcessesResult {
     /// Process IDs that could not be terminated.
     pub failed_pids: Vec<u32>,
     pub reopen_token: Option<String>,
+    pub cli_resume_token: Option<String>,
+    pub cli_resume_skipped: usize,
+    pub close_error: Option<String>,
 }
 
 #[cfg(unix)]
@@ -119,12 +126,14 @@ pub async fn kill_codex_processes(
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
     disconnect_cli: Option<bool>,
+    capture_cli_resume: Option<bool>,
 ) -> Result<KillCodexProcessesResult, String> {
     tokio::task::spawn_blocking(move || {
         close_codex_processes_blocking(
             reopen_desktop.unwrap_or(false),
             force_close.unwrap_or(false),
             disconnect_cli.unwrap_or(false),
+            capture_cli_resume.unwrap_or(false),
         )
     })
     .await
@@ -135,40 +144,14 @@ fn close_codex_processes_blocking(
     reopen_desktop: bool,
     force_close: bool,
     disconnect_cli: bool,
+    capture_cli_resume: bool,
 ) -> Result<KillCodexProcessesResult, String> {
     let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
     #[cfg(not(target_os = "linux"))]
-    let _ = disconnect_cli;
+    let _ = (disconnect_cli, capture_cli_resume);
     #[cfg(target_os = "linux")]
     if disconnect_cli && !force_close {
-        let mut sent = Vec::new();
-        let mut blocked = Vec::new();
-        for &pid in &pids {
-            match konsole_close::disconnect(pid) {
-                Ok(()) => sent.push(pid),
-                Err(error) if process_exists(pid) => blocked.push((pid, error)),
-                Err(_) => {}
-            }
-        }
-        wait_for_processes_to_exit(&sent, Duration::from_secs(8));
-        let errors = blocked
-            .into_iter()
-            .filter(|(pid, _)| process_exists(*pid))
-            .map(|(_, error)| error)
-            .chain(sent.into_iter().filter(|&pid| process_exists(pid)).map(konsole_close::still_open))
-            .collect::<Vec<_>>();
-        if !errors.is_empty() {
-            return Err(format!(
-                "Exit these sessions with Ctrl+D or /exit, then choose Retry switch.\n{}",
-                errors.join("\n")
-            ));
-        }
-        return Ok(KillCodexProcessesResult {
-            targeted_count: pids.len(),
-            killed_pids: pids,
-            failed_pids: Vec::new(),
-            reopen_token: None,
-        });
+        return close_konsole_sessions(&pids, capture_cli_resume);
     }
 
     // Capture exact desktop identities before termination. Detection failure must
@@ -282,7 +265,80 @@ fn close_codex_processes_blocking(
         killed_pids,
         failed_pids,
         reopen_token,
+        cli_resume_token: None,
+        cli_resume_skipped: 0,
+        close_error: None,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn close_konsole_sessions(
+    pids: &[u32],
+    capture_cli_resume: bool,
+) -> Result<KillCodexProcessesResult, String> {
+    use konsole_close::{terminal_label, Tab};
+
+    let mut disconnected = Vec::new();
+    let mut blocked = Vec::new();
+    for &pid in pids {
+        let attempt = Tab::from_pid(pid).and_then(|tab| {
+            let capture = capture_cli_resume.then(|| tab.capture(pid)).flatten();
+            tab.disconnect(pid)?;
+            Ok((tab, capture))
+        });
+        match attempt {
+            Ok((tab, capture)) => disconnected.push((pid, tab, capture)),
+            Err(error) => blocked.push((pid, format!("{}: {error}", terminal_label(pid)))),
+        }
+    }
+    let sent = disconnected.iter().map(|(pid, _, _)| *pid).collect::<Vec<_>>();
+    wait_for_processes_to_exit(&sent, Duration::from_secs(8));
+
+    let mut killed_pids = Vec::new();
+    let mut targets = Vec::new();
+    let mut skipped = 0;
+    for (pid, tab, capture) in disconnected {
+        if process_exists(pid) {
+            blocked.push((pid, format!("{}: Codex stayed open after Ctrl+D.", terminal_label(pid))));
+        } else {
+            killed_pids.push(pid);
+            if let Some(target) = capture.and_then(|capture| tab.capture_after_close(capture)) {
+                targets.push(target);
+            } else if capture_cli_resume {
+                skipped += 1;
+            }
+        }
+    }
+    blocked.retain(|(pid, _)| process_exists(*pid));
+    let close_error = (!blocked.is_empty()).then(|| {
+        let errors = blocked.iter().map(|(_, error)| error.as_str()).collect::<Vec<_>>();
+        format!("Exit these sessions with Ctrl+D or /exit, then choose Retry switch.\n{}", errors.join("\n"))
+    });
+    let cli_resume_token = konsole_resume::remember(targets);
+    Ok(KillCodexProcessesResult {
+        targeted_count: pids.len(),
+        killed_pids,
+        failed_pids: blocked.into_iter().map(|(pid, _)| pid).collect(),
+        reopen_token: None,
+        cli_resume_token,
+        cli_resume_skipped: skipped,
+        close_error,
+    })
+}
+
+#[tauri::command]
+pub async fn reopen_konsole_sessions(
+    account_id: String,
+    tokens: Vec<String>,
+) -> Result<(usize, usize), String> {
+    #[cfg(target_os = "linux")]
+    return konsole_resume::reopen(&account_id, tokens).await;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (account_id, tokens);
+        Err("CLI session reopening requires Konsole on Linux.".into())
+    }
 }
 
 #[cfg(unix)]
