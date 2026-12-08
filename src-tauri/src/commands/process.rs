@@ -281,6 +281,9 @@ fn close_konsole_sessions(
     let mut disconnected = Vec::new();
     let mut blocked = Vec::new();
     for &pid in pids {
+        if !is_current_linux_user_process(pid) {
+            continue;
+        }
         let attempt = Tab::from_pid(pid).and_then(|tab| {
             let capture = capture_cli_resume.then(|| tab.capture(pid)).flatten();
             tab.disconnect(pid)?;
@@ -390,10 +393,15 @@ fn expand_process_targets(root_pids: &[u32]) -> Vec<u32> {
 
 #[cfg(unix)]
 fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
-    let output = Command::new("ps")
-        .args(["-axo", "pid=,ppid=,uid="])
-        .output()
-        .ok()?;
+    let mut ps = Command::new("ps");
+    #[cfg(target_os = "linux")]
+    ps.args(["-u", &current_unix_uid()?.to_string(), "-o"]);
+    #[cfg(not(target_os = "linux"))]
+    ps.arg("-axo");
+    let output = ps.arg("pid=,ppid=,uid=").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut children_by_parent = HashMap::new();
@@ -432,6 +440,11 @@ fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
 }
 
 fn close_process(pid: u32, force: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    if !is_current_linux_user_process(pid) {
+        return true;
+    }
+
     #[cfg(unix)]
     {
         let killed = Command::new("/bin/kill")
@@ -503,7 +516,31 @@ fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(super) fn current_unix_uid() -> Option<u32> {
+    linux_effective_uid("/proc/self/status")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_current_linux_user_process(pid: u32) -> bool {
+    current_unix_uid()
+        .is_some_and(|uid| linux_effective_uid(&format!("/proc/{pid}/status")) == Some(uid))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_effective_uid(status_path: &str) -> Option<u32> {
+    let status = std::fs::read(status_path).ok()?;
+    // Linux reports real, effective, saved-set and filesystem UIDs in order.
+    String::from_utf8_lossy(&status)
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+#[cfg(target_os = "macos")]
 fn current_unix_uid() -> Option<u32> {
     Command::new("id")
         .arg("-u")
@@ -522,7 +559,10 @@ fn current_unix_uid() -> Option<u32> {
 }
 
 fn process_exists(pid: u32) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    return is_current_linux_user_process(pid);
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         return Command::new("ps")
             .arg("-p")
@@ -558,6 +598,7 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     {
         let mut pids = Vec::new();
         let mut bg_count = 0;
+        #[cfg(target_os = "macos")]
         let process_names = read_unix_process_names();
 
         // Include TTY so we can distinguish interactive CLI sessions from
@@ -609,7 +650,10 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
             // instead of relying on the first token.
             let first_token = command.split_whitespace().next().unwrap_or("");
             let is_codex_cli = first_token == "codex" || first_token.ends_with("/codex");
+            #[cfg(target_os = "macos")]
             let process_name = process_names.get(&pid).map(String::as_str);
+            #[cfg(not(target_os = "macos"))]
+            let process_name = None;
             #[cfg(target_os = "macos")]
             let bundle_identifier = read_macos_app_bundle_identifier(&command, process_name);
             #[cfg(not(target_os = "macos"))]
@@ -660,7 +704,7 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
     Ok((Vec::new(), 0))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn read_unix_process_names() -> HashMap<u32, String> {
     let Ok(output) = Command::new("ps").args(["-axo", "pid=,ucomm="]).output() else {
         return HashMap::new();

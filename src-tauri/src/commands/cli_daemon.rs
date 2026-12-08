@@ -64,6 +64,10 @@ pub(crate) async fn stop_cli_daemon_if_running() -> anyhow::Result<()> {
 fn running_daemon_pid(codex_home: &Path) -> Option<u32> {
     let pid_file = codex_home.join("app-server-daemon").join("daemon.pid");
     let pid = parse_daemon_pid(&std::fs::read_to_string(pid_file).ok()?)?;
+    #[cfg(target_os = "linux")]
+    if !super::process::is_current_linux_user_process(pid) {
+        return None;
+    }
     let command = read_process_command(pid)?;
     is_managed_daemon_command(&command).then_some(pid)
 }

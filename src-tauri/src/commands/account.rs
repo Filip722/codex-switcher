@@ -365,11 +365,17 @@ async fn restart_unix_ide_helpers() {
     use std::process::Stdio;
     use tokio::process::Command;
 
-    let output = Command::new("ps")
-        .args(["-eo", "pid,command"])
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let mut ps = Command::new("ps");
+    #[cfg(target_os = "linux")]
+    {
+        let Some(uid) = super::process::current_unix_uid() else {
+            return;
+        };
+        ps.args(["-ww", "-u", &uid.to_string(), "-o"]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    ps.arg("-eo");
+    let output = ps.arg("pid,command").kill_on_drop(true).output().await;
     let Ok(output) = output else {
         return;
     };
@@ -387,15 +393,23 @@ async fn restart_unix_ide_helpers() {
             || command.contains(".vscode/extensions/openai.chatgpt"))
             && (command.ends_with("codex app-server --analytics-default-enabled")
                 || command.contains("/codex app-server"));
-        if is_ide_helper && pid.parse::<u32>().is_ok() {
-            let _ = Command::new("kill")
-                .args(["-9", pid])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await;
+        if !is_ide_helper {
+            continue;
         }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        if !super::process::is_current_linux_user_process(pid) {
+            continue;
+        }
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await;
     }
 }
 
