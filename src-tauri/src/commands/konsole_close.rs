@@ -5,8 +5,8 @@ use std::{fs, path::PathBuf, process::Command};
 use uuid::Uuid;
 
 pub(super) struct Tab {
-    service: String,
-    path: String,
+    pub service: String,
+    pub path: String,
 }
 
 pub(super) struct ResumeCapture {
@@ -17,6 +17,7 @@ pub(super) struct ResumeCapture {
 }
 
 pub(super) struct ResumeTarget {
+    pub tab: Tab,
     pub id: Uuid,
     pub cwd: PathBuf,
     pub executable: PathBuf,
@@ -85,9 +86,10 @@ impl Tab {
         })
     }
 
-    pub fn capture_after_close(&self, capture: ResumeCapture) -> Option<ResumeTarget> {
+    pub fn capture_after_close(self, capture: ResumeCapture) -> Option<ResumeTarget> {
         let id = fresh_resume_id(&capture.previous_ids, &self.displayed_text()?)?;
         Some(ResumeTarget {
+            tab: self,
             id,
             cwd: capture.cwd,
             executable: capture.executable,
@@ -205,7 +207,7 @@ pub(super) fn terminal_label(pid: u32) -> String {
         )
 }
 
-fn address(value: &str, prefix: &str) -> bool {
+pub(super) fn address(value: &str, prefix: &str) -> bool {
     value.strip_prefix(prefix).is_some_and(|suffix| {
         !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
     })
