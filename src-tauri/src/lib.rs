@@ -27,7 +27,13 @@ use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        commands::restore_main_window(app);
+    }));
+
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -46,6 +52,16 @@ pub fn run() {
             #[cfg(desktop)]
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    // Linux has no tray popup window. Let the last window close
+                    // normally when the tray cannot be used to reopen it.
+                    #[cfg(target_os = "linux")]
+                    if auth::load_app_settings()
+                        .unwrap_or_default()
+                        .tray_display_mode
+                        == types::TrayDisplayMode::Hidden
+                    {
+                        return;
+                    }
                     api.prevent_close();
                     #[cfg(target_os = "macos")]
                     if commands::should_prompt_for_close_behavior() {
