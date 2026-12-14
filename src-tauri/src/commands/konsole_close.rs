@@ -82,7 +82,7 @@ impl Tab {
             cwd: codex_working_directory(cwd, args)?,
             executable,
             no_daemon,
-            previous_ids: resume_ids(&self.displayed_text()?),
+            previous_ids: resume_ids(self.displayed_text()?.lines().map(str::trim)),
         })
     }
 
@@ -163,10 +163,10 @@ fn env_value<'a>(environment: &'a [u8], key: &[u8]) -> Option<&'a str> {
         .and_then(|value| std::str::from_utf8(value).ok())
 }
 
-fn resume_ids(text: &str) -> Vec<Uuid> {
+fn resume_ids<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Uuid> {
     let mut ids = Vec::new();
     let mut reconnect = false;
-    for line in text.lines().map(str::trim) {
+    for line in lines {
         let candidate = if reconnect {
             line.strip_prefix("codex resume ")
         } else {
@@ -190,7 +190,20 @@ fn resume_ids(text: &str) -> Vec<Uuid> {
 }
 
 fn fresh_resume_id(previous_ids: &[Uuid], text: &str) -> Option<Uuid> {
-    let mut fresh = resume_ids(text)
+    // Konsole restores shell history when Codex exits its alternate screen.
+    // Only the final exit block belongs to this disconnect. A partial block
+    // must not fall back to a valid command from an older session.
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    let start = lines
+        .iter()
+        .rposition(|line| {
+            line.starts_with("Disconnected from this task.")
+                || *line == "Disconnected. No turn is running."
+                || line.starts_with("To continue this session, run")
+                || line.starts_with("Session ID: ")
+        })
+        .unwrap_or(0);
+    let mut fresh = resume_ids(lines[start..].iter().copied())
         .into_iter()
         .filter(|id| !previous_ids.contains(id));
     let id = fresh.next()?;
@@ -233,6 +246,31 @@ mod tests {
         }
         assert!(matches!(result, Err(error) if error == "No directly addressable Konsole tab."));
         assert!(still_running);
+    }
+
+    #[test]
+    fn restored_shell_history_does_not_hide_the_latest_codex_exit() {
+        let old = Uuid::from_u128(1);
+        let current = Uuid::from_u128(2);
+        let history = format!(
+            "Disconnected. No turn is running.\nTo reconnect, run:\n  codex resume {old}\n$ codex"
+        );
+        let exit = format!(
+            "{history}\nDisconnected from this task. Any running work continues.\n\
+             To reconnect, run:\n  codex resume {current}\n$ "
+        );
+        assert_eq!(fresh_resume_id(&[], &exit), Some(current));
+        assert_eq!(fresh_resume_id(&[current], &exit), None);
+
+        let standalone = format!(
+            "{history}\nTo continue this session, run:\n  codex resume {current}\n\
+             Or run codex resume --all and select test."
+        );
+        assert_eq!(fresh_resume_id(&[], &standalone), Some(current));
+        let malformed = format!(
+            "{history}\nDisconnected. No turn is running.\nTo reconnect, run:\n  codex resume bad-id"
+        );
+        assert_eq!(fresh_resume_id(&[], &malformed), None);
     }
 
     #[test]
